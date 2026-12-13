@@ -56,6 +56,35 @@ class MoodleAuthError(RuntimeError):
     """Raised when SSO authentication fails (bad credentials, layout change)."""
 
 
+# TEMPORARY (oauth-playwright-temp): the plain-requests SSO POST is silently
+# rejected by the NCCU portal (no .LDAPAUTH, same response for a wrong password),
+# while a real browser login succeeds. Until the cause is found, the SSO step is
+# done in headless Chromium and its cookies are handed back to requests, which
+# still does the rest of the flow. Set MOODLE_LOGIN_MODE=requests to disable.
+_BROWSER_LOGIN = os.environ.get("MOODLE_LOGIN_MODE", "browser") == "browser"
+
+
+def _browser_sso_cookies(login_url: str, username: str, password: str) -> tuple[list[dict], bool]:
+    """Log in to the NCCU SSO page in headless Chromium. Returns (cookies, ok)."""
+    from playwright.sync_api import sync_playwright  # optional dependency, temp only
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(args=["--no-sandbox"])
+        try:
+            ctx = browser.new_context(user_agent=UA)
+            page = ctx.new_page()
+            page.goto(login_url, wait_until="domcontentloaded")
+            page.fill("#captcha_Login1_UserName", username)
+            page.fill("#captcha_Login1_Password", password)
+            page.click("#captcha_Login1_LoginButton")
+            page.wait_for_timeout(5000)
+            cookies = ctx.cookies()
+        finally:
+            browser.close()
+    ok = any(c["name"] == ".LDAPAUTH" for c in cookies)
+    return cookies, ok
+
+
 def _inputs(scope) -> dict[str, str]:
     return {i.get("name"): i.get("value", "") for i in scope.find_all("input") if i.get("name")}
 
@@ -145,30 +174,39 @@ class MoodleClient:
         sso_app_url = portal + return_path if return_path.startswith("/") else login_url
         allow_submit_url = f"{portal}/SSOService.asmx/AllowSubmit"
 
-        # 1. GET login form -> ASP.NET hidden state.
-        r = s.get(login_url)
-        r.raise_for_status()
-        soup = BeautifulSoup(r.text, "html.parser")
-        if not soup.select_one("#captcha_Login1_UserName"):
-            raise MoodleAuthError("Login page layout changed; aborting before a failed attempt.")
-        payload = _inputs(soup.find("form"))
+        if _BROWSER_LOGIN:
+            # TEMP: SSO login in a real browser; hand its cookies to requests.
+            cookies, ok = _browser_sso_cookies(login_url, username, password)
+            if not ok:
+                raise MoodleAuthError("Incorrect username or password.")
+            for c in cookies:
+                s.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
+            r = s.get(sso_app_url, headers={"Referer": login_url})
+        else:
+            # 1. GET login form -> ASP.NET hidden state.
+            r = s.get(login_url)
+            r.raise_for_status()
+            soup = BeautifulSoup(r.text, "html.parser")
+            if not soup.select_one("#captcha_Login1_UserName"):
+                raise MoodleAuthError("Login page layout changed; aborting before a failed attempt.")
+            payload = _inputs(soup.find("form"))
 
-        # 2. POST credentials. The login control is a LinkButton, so the
-        #    postback is driven by __EVENTTARGET, not a submit-button value.
-        payload["captcha$Login1$UserName"] = username
-        payload["captcha$Login1$Password"] = password
-        payload["__EVENTTARGET"] = "captcha$Login1$LoginButton"
-        payload["__EVENTARGUMENT"] = ""
-        r = s.post(
-            login_url,
-            data=payload,
-            headers={"Origin": portal, "Referer": login_url},
-            allow_redirects=True,
-        )
-        # The auth ticket (.LDAPAUTH) is issued only on success. If it's absent,
-        # the login was rejected — fail here, immediately, before the token/WS steps.
-        if not any(c.name == ".LDAPAUTH" for c in s.cookies):
-            raise MoodleAuthError("Incorrect username or password.")
+            # 2. POST credentials. The login control is a LinkButton, so the
+            #    postback is driven by __EVENTTARGET, not a submit-button value.
+            payload["captcha$Login1$UserName"] = username
+            payload["captcha$Login1$Password"] = password
+            payload["__EVENTTARGET"] = "captcha$Login1$LoginButton"
+            payload["__EVENTARGUMENT"] = ""
+            r = s.post(
+                login_url,
+                data=payload,
+                headers={"Origin": portal, "Referer": login_url},
+                allow_redirects=True,
+            )
+            # The auth ticket (.LDAPAUTH) is issued only on success. If it's absent,
+            # the login was rejected — fail here, immediately, before the token/WS steps.
+            if not any(c.name == ".LDAPAUTH" for c in s.cookies):
+                raise MoodleAuthError("Incorrect username or password.")
 
         # 3. Land on the SSO app page and parse its handoff form (one-time token).
         if sso_app_url.rsplit("/", 1)[-1].split("?")[0] not in r.url:
