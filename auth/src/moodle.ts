@@ -182,6 +182,9 @@ export async function loginAndMintToken(username: string, password: string): Pro
       throw new MoodleAuthError("Login page layout changed; aborting before a failed attempt.");
     }
     const payload = formInputs($, $("form").first());
+    // The language switcher is a submit button; a browser sends it only when clicked.
+    // Sending it makes the server treat the POST as a language change and skip the login.
+    delete payload["languageChange"];
 
     // 2. POST credentials via the LinkButton postback (__EVENTTARGET).
     payload["captcha$Login1$UserName"] = username;
