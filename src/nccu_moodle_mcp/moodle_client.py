@@ -190,6 +190,10 @@ class MoodleClient:
             if not soup.select_one("#captcha_Login1_UserName"):
                 raise MoodleAuthError("Login page layout changed; aborting before a failed attempt.")
             payload = _inputs(soup.find("form"))
+            # The language switcher is a submit button; a browser sends it only when
+            # clicked. Sending it makes the server treat the POST as a language change
+            # and skip the login (the cause of the silent rejection).
+            payload.pop("languageChange", None)
 
             # 2. POST credentials. The login control is a LinkButton, so the
             #    postback is driven by __EVENTTARGET, not a submit-button value.
