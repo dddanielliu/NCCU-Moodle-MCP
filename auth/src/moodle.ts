@@ -8,8 +8,60 @@
  */
 import axios, { AxiosInstance, AxiosResponse } from "axios";
 import { wrapper } from "axios-cookiejar-support";
-import { CookieJar } from "tough-cookie";
+import { CookieJar, Cookie } from "tough-cookie";
 import * as cheerio from "cheerio";
+import { chromium } from "playwright-core";
+
+// TEMP quick patch: the plain-HTTP SSO POST is silently rejected (no .LDAPAUTH,
+// same response for a wrong password) while a real browser login succeeds. Until
+// the cause is found, SSO steps 1-2 run in headless Chromium and the resulting
+// cookies are copied into the jar; the rest of the flow stays HTTP.
+// MOODLE_LOGIN_MODE=requests switches back to the plain-HTTP path.
+const BROWSER_LOGIN = (process.env.MOODLE_LOGIN_MODE ?? "browser") === "browser";
+
+interface BrowserCookie {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  secure: boolean;
+  httpOnly: boolean;
+}
+
+async function browserSsoLogin(loginUrl: string, username: string, password: string): Promise<BrowserCookie[]> {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROMIUM_PATH || undefined,
+    args: ["--no-sandbox"],
+  });
+  try {
+    const ctx = await browser.newContext({ userAgent: UA });
+    const page = await ctx.newPage();
+    await page.goto(loginUrl, { waitUntil: "domcontentloaded" });
+    await page.fill("#captcha_Login1_UserName", username);
+    await page.fill("#captcha_Login1_Password", password);
+    await page.click("#captcha_Login1_LoginButton");
+    await page.waitForTimeout(5000);
+    return (await ctx.cookies()) as BrowserCookie[];
+  } finally {
+    await browser.close();
+  }
+}
+
+async function copyCookiesToJar(jar: CookieJar, cookies: BrowserCookie[]): Promise<void> {
+  for (const c of cookies) {
+    const domain = c.domain.replace(/^\./, "");
+    const cookie = new Cookie({
+      key: c.name,
+      value: c.value,
+      domain,
+      path: c.path || "/",
+      secure: !!c.secure,
+      httpOnly: !!c.httpOnly,
+      hostOnly: !c.domain.startsWith("."),
+    });
+    await jar.setCookie(cookie, `https://${domain}${c.path || "/"}`);
+  }
+}
 
 const MOODLE = "https://moodle.nccu.edu.tw";
 
@@ -111,30 +163,43 @@ export async function loginAndMintToken(username: string, password: string): Pro
   const ssoAppUrl = returnPath.startsWith("/") ? portal + returnPath : loginUrl;
   const allowSubmitUrl = `${portal}/SSOService.asmx/AllowSubmit`;
 
-  // 1. GET login form -> ASP.NET hidden state.
-  let r = await client.get(loginUrl);
-  let $ = cheerio.load(r.data);
-  if ($("#captcha_Login1_UserName").length === 0) {
-    throw new MoodleAuthError("Login page layout changed; aborting before a failed attempt.");
-  }
-  const payload = formInputs($, $("form").first());
+  let r: AxiosResponse;
+  let $: cheerio.CheerioAPI;
+  if (BROWSER_LOGIN) {
+    // TEMP: steps 1-2 in headless Chromium; hand its cookies to the jar.
+    const cookies = await browserSsoLogin(loginUrl, username, password);
+    if (!cookies.some((c) => c.name === ".LDAPAUTH")) {
+      throw new MoodleAuthError("Incorrect username or password.");
+    }
+    await copyCookiesToJar(jar, cookies);
+    r = await client.get(ssoAppUrl, { headers: { Referer: loginUrl } });
+    $ = cheerio.load(r.data);
+  } else {
+    // 1. GET login form -> ASP.NET hidden state.
+    r = await client.get(loginUrl);
+    $ = cheerio.load(r.data);
+    if ($("#captcha_Login1_UserName").length === 0) {
+      throw new MoodleAuthError("Login page layout changed; aborting before a failed attempt.");
+    }
+    const payload = formInputs($, $("form").first());
 
-  // 2. POST credentials via the LinkButton postback (__EVENTTARGET).
-  payload["captcha$Login1$UserName"] = username;
-  payload["captcha$Login1$Password"] = password;
-  payload["__EVENTTARGET"] = "captcha$Login1$LoginButton";
-  payload["__EVENTARGUMENT"] = "";
-  r = await client.post(loginUrl, form(payload), {
-    headers: {
-      Origin: portal,
-      Referer: loginUrl,
-      "Content-Type": "application/x-www-form-urlencoded",
-    },
-  });
+    // 2. POST credentials via the LinkButton postback (__EVENTTARGET).
+    payload["captcha$Login1$UserName"] = username;
+    payload["captcha$Login1$Password"] = password;
+    payload["__EVENTTARGET"] = "captcha$Login1$LoginButton";
+    payload["__EVENTARGUMENT"] = "";
+    r = await client.post(loginUrl, form(payload), {
+      headers: {
+        Origin: portal,
+        Referer: loginUrl,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+    });
 
-  // The .LDAPAUTH ticket is issued only on success.
-  if (!hasCookie(jar, ".LDAPAUTH")) {
-    throw new MoodleAuthError("Incorrect username or password.");
+    // The .LDAPAUTH ticket is issued only on success.
+    if (!hasCookie(jar, ".LDAPAUTH")) {
+      throw new MoodleAuthError("Incorrect username or password.");
+    }
   }
 
   // 3. Land on the SSO app page and parse its handoff form.

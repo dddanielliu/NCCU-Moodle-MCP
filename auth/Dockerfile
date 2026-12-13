@@ -14,6 +14,9 @@ RUN npm run build
 FROM node:22.11.0-alpine AS prod
 WORKDIR /app
 ENV NODE_ENV=production
+# TEMP (browser SSO login): system Chromium for playwright-core.
+RUN apk add --no-cache chromium
+ENV CHROMIUM_PATH=/usr/bin/chromium
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=build /app/dist ./dist
